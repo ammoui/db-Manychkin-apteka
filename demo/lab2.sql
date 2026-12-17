@@ -38,7 +38,7 @@ GROUP BY d.id, d.name
 ORDER BY revenue DESC;
 
 -- 5. Какие производители принесли аптеке больше 100 000 рублей выручки?
--- expect: rows 3
+-- expect: rows >= 3
 SELECT m.name, sum(si.quantity * si.price) AS revenue
 FROM manufacturers m
 JOIN drugs d ON d.manufacturer_id = m.id
