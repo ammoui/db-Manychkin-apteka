@@ -259,6 +259,50 @@ docker compose exec -T db dropdb -U postgres app_restore
 
 `-Fc` — сжатый формат, который понимает `pg_restore`.
 
+## Производительность
+
+**Данные.** `db/30_bigdata.sql` через `generate_series` добавляет 100 000 продаж за 2025 – лето 2026 и по позиции в каждой. В `sales` 101 512 строк, в `sale_items` 101 519. `setseed(0.5)` делает данные одинаковыми при каждом пересоздании базы.
+
+**Три медленных запроса и индексы** (`db/31_indexes.sql`, планы в `demo/lab5.sql`, время из `EXPLAIN ANALYZE`):
+
+| Запрос | Индекс | До: план, время | После: план, время |
+| --- | --- | --- | --- |
+| 1. Продажи по рецепту Р-2026-0003 (`prescription_id = 3`, 1 строка) | `sales_prescription_idx (prescription_id)` | Seq Scan, 5.8 мс | Index Scan, 0.03 мс |
+| 2. Продажи за 1 марта 2026 (диапазон `sold_at`, 202 строки) | `sales_sold_at_idx (sold_at)` | Seq Scan, 4.5 мс | Bitmap Index Scan, 0.6 мс |
+| 3. Покупки покупателя 3 за март 2026 по порядку (176 строк) | составной `sales_customer_sold_at_idx (customer_id, sold_at)` | Seq Scan, 5.3 мс | Index Scan, 0.25 мс |
+
+Без индекса база читает все ~100 000 строк (`Seq Scan`) и отбрасывает лишние. С индексом сразу находит нужные строки по B-дереву. В составном индексе сначала `customer_id` (условие `=`), потом `sold_at` (диапазон и сортировка): строки одного покупателя лежат в индексе рядом и уже упорядочены по дате, поэтому `ORDER BY` не нужен отдельной сортировкой.
+
+**Индексы на внешних ключах** больших таблиц: `sales.prescription_id` → `sales_prescription_idx`, `sales.customer_id` → `sales_customer_sold_at_idx` (начинается с `customer_id`), `sale_items.drug_id` → `sale_items_drug_idx`, `sale_items.sale_id` → первичный ключ `(sale_id, drug_id)`.
+
+**Когда индекс не помогает** (шаг 8): `WHERE date_trunc('month', sold_at) = '2026-03-01'`. Индекс по `sold_at` есть, но в условии функция над колонкой: индекс хранит значения `sold_at`, а не результат `date_trunc`, поэтому база перебирает таблицу (Seq Scan, ~15 мс). Правильно писать диапазон: `sold_at >= '2026-03-01' AND sold_at < '2026-04-01'`.
+
+**Особые индексы (★):**
+
+- частичный `sales_rx_sold_at_idx (sold_at) WHERE prescription_id IS NOT NULL` — только продажи по рецепту, их мало, индекс занимает 16 kB;
+- покрывающий `sale_items_drug_idx (drug_id) INCLUDE (quantity, price)` — выручка по препарату считается из индекса без чтения таблицы (`Index Only Scan`).
+
+**Секционирование (★★)** (`db/32_partitions.sql`): архив продаж `sales_archive` разбит по годам на секции `sales_archive_2025` и `sales_archive_2026`. Запрос за март 2025 читает только секцию 2025 года, вторую база отбрасывает по условию на дату.
+
+**Размеры** (`pg_size_pretty`):
+
+| Таблица | Данные | Индексы | Всего |
+| --- | --- | --- | --- |
+| `sales` | 5432 kB | 8344 kB | 13 MB |
+| `sale_items` | 5176 kB | 6056 kB | 11 MB |
+
+| Индекс | Размер |
+| --- | --- |
+| `sales_pkey` | 2240 kB |
+| `sales_sold_at_idx` | 2240 kB |
+| `sales_customer_sold_at_idx` | 3144 kB |
+| `sales_prescription_idx` | 704 kB |
+| `sales_rx_sold_at_idx` | 16 kB |
+| `sale_items_pkey` | 2912 kB |
+| `sale_items_drug_idx` | 3144 kB |
+
+Индексы `sales` занимают больше самой таблицы. Это цена индексов: место на диске и замедление вставки, ведь при каждой новой продаже база обновляет все пять индексов.
+
 ## Что сделано по лабам
 
 | Лаба | Что сделано | Сценарий |
@@ -267,7 +311,7 @@ docker compose exec -T db dropdb -U postgres app_restore
 | 2 | 16 запросов: JOIN, группировка, «сироты», подзапросы, изменение данных, топ-3 по месяцам, накопительная выручка, динамика к прошлому месяцу, календарь продаж | `demo/lab2.sql` |
 | 3 | Представления `v_sale_card`, `v_prescription_balance`, отчёт `mv_monthly_revenue`; функции `sale_total`, `prescription_remaining`, `find_sales`; продажа по рецепту `sell_by_prescription`; триггер правила «рецептурное только по рецепту», `updated_at` у препаратов, журнал `sales_log` и `sale_state_at` | `demo/lab3.sql` |
 | 4 | Откат транзакции при ошибке, гонка при продаже по рецепту и исправление блокировкой `FOR UPDATE`, роли `app_reader` и `app_writer`, изоляция READ COMMITTED и REPEATABLE READ, взаимоблокировка, RLS, резервная копия | `demo/lab4.sql`, `demo/race.sql`, `demo/race_fixed.sql`, `demo/isolation_rc.sql`, `demo/isolation_rr.sql`, `demo/deadlock.sql`, `demo/rls.sql` |
-| 5 | ... | `demo/lab5.sql` |
+| 5 | 100 000 продаж через `generate_series`, индексы под три запроса (один составной), индексы на внешних ключах, частичный и покрывающий индексы, секционирование архива по годам, размеры | `demo/lab5.sql` |
 
 <!--
   Разделы, которые добавляются по ходу курса:
